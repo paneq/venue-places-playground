@@ -1,0 +1,18 @@
+# Restate server for local development. The Go service runs on the host (go run .)
+# and is registered with: make register
+services:
+  restate:
+    image: docker.io/restatedev/restate:1.8.1
+    environment:
+      # A fixed node name, so that a recreated container resumes from the data in the volume.
+      RESTATE_NODE_NAME: restate-1
+    ports:
+      - "8080:8080" # ingress: the HTTP API used by the UI
+      - "9070:9070" # admin API and Restate's web UI (http://localhost:9070)
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - restate-data:/restate-data
+
+volumes:
+  restate-data:

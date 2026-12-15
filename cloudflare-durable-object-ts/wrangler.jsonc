@@ -1,0 +1,11 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "venue-places",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "durable_objects": {
+    "bindings": [{ "name": "VENUE", "class_name": "VenueDurableObject" }],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["VenueDurableObject"] }],
+  "observability": { "enabled": true },
+}
