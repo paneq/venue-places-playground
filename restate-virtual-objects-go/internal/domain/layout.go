@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -75,6 +76,41 @@ type Row struct {
 // Sector ids and row labels cannot contain "-", so ids are unambiguous.
 func SeatID(sectorID, rowLabel string, number int) string {
 	return fmt.Sprintf("%s-%s-%d", sectorID, rowLabel, number)
+}
+
+// HasSeat reports whether a seat id names a seat of the layout.
+func (l Layout) HasSeat(seatID string) bool {
+	parts := strings.Split(seatID, "-")
+	if len(parts) != 3 {
+		return false
+	}
+	sectorID, rowLabel, numberText := parts[0], parts[1], parts[2]
+	number, err := strconv.Atoi(numberText)
+	if err != nil || strconv.Itoa(number) != numberText {
+		return false // not a number, or not written the way SeatID writes it (e.g. "07")
+	}
+	for _, sector := range l.Sectors {
+		if sector.ID != sectorID || sector.Kind != Seated {
+			continue
+		}
+		for _, row := range sector.Rows {
+			if row.Label == rowLabel {
+				return number >= 1 && number <= row.Seats
+			}
+		}
+	}
+	return false
+}
+
+// StandingCapacity returns the capacity of a standing sector; ok is false when the layout has no
+// standing sector with this id.
+func (l Layout) StandingCapacity(sectorID string) (capacity int, ok bool) {
+	for _, sector := range l.Sectors {
+		if sector.ID == sectorID && sector.Kind == Standing {
+			return sector.Capacity, true
+		}
+	}
+	return 0, false
 }
 
 // SeatCount is the number of seats in a seated sector, 0 for a standing one.

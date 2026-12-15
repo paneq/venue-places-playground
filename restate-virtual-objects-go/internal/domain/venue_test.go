@@ -7,38 +7,39 @@ import (
 )
 
 func TestInitializeStartsWithEverySeatFreeAndStandingSectorsEmpty(t *testing.T) {
-	venue, changed, err := Initialize(nil, "arena-1", arena())
-
+	layout, changed, err := Initialize(nil, "arena-1", arena())
 	require.NoError(t, err)
 	require.True(t, changed)
-	require.Equal(t, "arena-1", venue.ID())
+
+	venue := NewVenue("arena-1", layout)
+
 	require.Equal(t, []string{"", "", "", "", ""}, holders(venue, allSeats...))
 	require.Equal(t, 5, venue.AvailableStandingPlaces("FLOOR"))
 	require.Empty(t, venue.Bookings())
 }
 
 func TestInitializeAgainWithTheSameLayoutIsANoOp(t *testing.T) {
-	venue := newArena(t)
+	layout := arenaLayout(t)
 
-	again, changed, err := Initialize(venue, "arena-1", arena())
+	again, changed, err := Initialize(&layout, "arena-1", arena())
 
 	require.NoError(t, err)
 	require.False(t, changed)
-	require.Same(t, venue, again)
+	require.Equal(t, layout, again)
 }
 
 func TestInitializeAgainWithADifferentLayoutIsRejected(t *testing.T) {
-	venue := newArena(t)
+	layout := arenaLayout(t)
 	other := arena()
 	other.Name = "Other"
 
-	_, _, err := Initialize(venue, "arena-1", other)
+	_, _, err := Initialize(&layout, "arena-1", other)
 
 	requireRejection(t, err, ReasonVenueAlreadyInitialized, "venue arena-1 is already initialized with a different layout")
 }
 
 func TestCommandsRequireAnInitializedVenue(t *testing.T) {
-	_, err := RequireVenue(nil, "arena-9")
+	_, err := RequireLayout(nil, "arena-9")
 
 	requireRejection(t, err, ReasonVenueNotFound, "venue arena-9 does not exist, initialize it first")
 }
@@ -46,13 +47,14 @@ func TestCommandsRequireAnInitializedVenue(t *testing.T) {
 func TestBookFreeSeats(t *testing.T) {
 	venue := newArena(t)
 
-	outcome, err := venue.Book(bookingRequest(withSeats("A-1-1", "A-1-2")))
+	decision, err := venue.Book(bookingRequest(withSeats("A-1-1", "A-1-2")))
 
 	require.NoError(t, err)
-	require.Equal(t, Outcome{
-		Booking: Booking{BookingID: "b-1", Customer: "Alice", Seats: []string{"A-1-1", "A-1-2"}, Status: Active},
-		Changed: true,
-	}, outcome)
+	require.True(t, decision.Changed)
+	require.Equal(t, Booking{BookingID: "b-1", Customer: "Alice", Seats: []string{"A-1-1", "A-1-2"}, Status: Active},
+		decision.Booking)
+	require.Equal(t, []SeatChange{{SeatID: "A-1-1", Holder: "b-1"}, {SeatID: "A-1-2", Holder: "b-1"}}, decision.Seats)
+	require.Empty(t, decision.Standing)
 	require.Equal(t, []string{"b-1", "b-1", ""}, holders(venue, "A-1-1", "A-1-2", "A-1-3"))
 }
 
@@ -134,13 +136,15 @@ func TestBookRejectsTheSameStandingSectorTwiceInOneRequest(t *testing.T) {
 
 func TestBookSeatsAndStandingPlacesTogether(t *testing.T) {
 	venue := newArena(t)
+	mustBook(t, venue, withID("alice", "Alice"), withStanding("FLOOR", 1))
 
-	booking := mustBook(t, venue, withSeats("A-2-1"), withStanding("FLOOR", 2))
+	decision, err := venue.Book(bookingRequest(withSeats("A-2-1"), withStanding("FLOOR", 2)))
 
-	require.Equal(t, []string{"A-2-1"}, booking.Seats)
-	require.Equal(t, []StandingPlaces{{SectorID: "FLOOR", Quantity: 2}}, booking.Standing)
+	require.NoError(t, err)
+	require.Equal(t, []SeatChange{{SeatID: "A-2-1", Holder: "b-1"}}, decision.Seats)
+	require.Equal(t, []StandingChange{{SectorID: "FLOOR", Taken: 3}}, decision.Standing)
 	require.Equal(t, "b-1", venue.HolderOf("A-2-1"))
-	require.Equal(t, 3, venue.AvailableStandingPlaces("FLOOR"))
+	require.Equal(t, 2, venue.AvailableStandingPlaces("FLOOR"))
 }
 
 func TestBookTakesNoSeatWhenStandingPlacesAreNotAvailable(t *testing.T) {
@@ -188,7 +192,7 @@ func TestRepeatedBookingReturnsTheExistingBookingUnchanged(t *testing.T) {
 	repeated, err := venue.Book(bookingRequest(withSeats("A-1-2", "A-1-1"), withStanding("FLOOR", 1)))
 
 	require.NoError(t, err)
-	require.Equal(t, Outcome{Booking: first, Changed: false}, repeated)
+	require.Equal(t, Decision{Booking: first, Changed: false}, repeated)
 	require.Equal(t, 4, venue.AvailableStandingPlaces("FLOOR"))
 }
 
@@ -217,10 +221,10 @@ func TestCancelFreesSeatsAndStandingPlaces(t *testing.T) {
 	venue := newArena(t)
 	mustBook(t, venue, withSeats("A-1-1", "A-2-2"), withStanding("FLOOR", 3))
 
-	outcome, err := venue.Cancel("b-1")
+	decision, err := venue.Cancel("b-1")
 
 	require.NoError(t, err)
-	require.Equal(t, Outcome{
+	require.Equal(t, Decision{
 		Booking: Booking{
 			BookingID: "b-1",
 			Customer:  "Alice",
@@ -228,8 +232,10 @@ func TestCancelFreesSeatsAndStandingPlaces(t *testing.T) {
 			Standing:  []StandingPlaces{{SectorID: "FLOOR", Quantity: 3}},
 			Status:    Cancelled,
 		},
-		Changed: true,
-	}, outcome)
+		Changed:  true,
+		Seats:    []SeatChange{{SeatID: "A-1-1"}, {SeatID: "A-2-2"}},
+		Standing: []StandingChange{{SectorID: "FLOOR", Taken: 0}},
+	}, decision)
 	require.Equal(t, []string{"", ""}, holders(venue, "A-1-1", "A-2-2"))
 	require.Equal(t, 5, venue.AvailableStandingPlaces("FLOOR"))
 }
@@ -266,7 +272,7 @@ func TestCancellingTwiceIsANoOp(t *testing.T) {
 	second, err := venue.Cancel("b-1")
 
 	require.NoError(t, err)
-	require.Equal(t, Outcome{Booking: first.Booking, Changed: false}, second)
+	require.Equal(t, Decision{Booking: first.Booking, Changed: false}, second)
 }
 
 func TestCancelRejectsAnUnknownBooking(t *testing.T) {

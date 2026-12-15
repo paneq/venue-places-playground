@@ -2,6 +2,7 @@ package venueobject_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -116,8 +117,8 @@ func TestVenueAPI(t *testing.T) {
 		venueID := api.initializedVenue(t, smallArena)
 
 		statuses := concurrently(20, func(i int) int {
-			return api.post(t, venueID, "book",
-				fmt.Sprintf(`{"bookingId": "b-%d", "customer": "Fan %d", "seats": ["A-1-1"]}`, i, i)).status
+			return api.postStatus(t.Context(), venueID, "book",
+				fmt.Sprintf(`{"bookingId": "b-%d", "customer": "Fan %d", "seats": ["A-1-1"]}`, i, i))
 		})
 
 		require.Equal(t, 1, count(statuses, http.StatusOK))
@@ -129,8 +130,8 @@ func TestVenueAPI(t *testing.T) {
 			`{"name": "Club", "sectors": [{"kind": "standing", "id": "FLOOR", "name": "Floor", "capacity": 10}]}`)
 
 		statuses := concurrently(25, func(i int) int {
-			return api.post(t, venueID, "book", fmt.Sprintf(
-				`{"bookingId": "b-%d", "customer": "Fan %d", "standing": [{"sectorId": "FLOOR", "quantity": 1}]}`, i, i)).status
+			return api.postStatus(t.Context(), venueID, "book", fmt.Sprintf(
+				`{"bookingId": "b-%d", "customer": "Fan %d", "standing": [{"sectorId": "FLOOR", "quantity": 1}]}`, i, i))
 		})
 
 		require.Equal(t, 10, count(statuses, http.StatusOK))
@@ -226,6 +227,60 @@ func TestVenueAPI(t *testing.T) {
 		require.Equal(t, http.StatusNotFound, response.status)
 	})
 
+	t.Run("stores one small state entry per booking, taken seat and standing sector", func(t *testing.T) {
+		venueID := api.initializedVenue(t, smallArena)
+		api.post(t, venueID, "book",
+			`{"bookingId": "b-1", "customer": "Alice", "seats": ["A-1-1", "A-1-2"], "standing": [{"sectorId": "FLOOR", "quantity": 2}]}`)
+		api.post(t, venueID, "book", `{"bookingId": "b-2", "customer": "Bob", "standing": [{"sectorId": "FLOOR", "quantity": 1}]}`)
+
+		require.Equal(t, []string{
+			"booking/b-1", "booking/b-2", "bookingCount", "layout", "seat/A-1-1", "seat/A-1-2", "standing/FLOOR",
+		}, stateKeys(t, env.AdminPort(), venueID))
+
+		api.post(t, venueID, "cancel", `{"bookingId": "b-1"}`)
+
+		require.Equal(t, []string{"booking/b-1", "booking/b-2", "bookingCount", "layout", "standing/FLOOR"},
+			stateKeys(t, env.AdminPort(), venueID))
+	})
+
+	t.Run("shows a consistent venue while bookings are being made", func(t *testing.T) {
+		venueID := api.initializedVenue(t,
+			`{"name": "Club", "sectors": [{"kind": "standing", "id": "FLOOR", "name": "Floor", "capacity": 1000}]}`)
+		done := make(chan struct{})
+		var reads []response
+		var readers sync.WaitGroup
+		readers.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					read, err := api.do(t.Context(), http.MethodGet, venueID, "getState", "")
+					if err != nil {
+						read = response{body: err.Error()}
+					}
+					reads = append(reads, read)
+				}
+			}
+		})
+
+		statuses := concurrently(40, func(i int) int {
+			return api.postStatus(t.Context(), venueID, "book", fmt.Sprintf(
+				`{"bookingId": "b-%d", "customer": "Fan %d", "standing": [{"sectorId": "FLOOR", "quantity": 2}]}`, i, i))
+		})
+		close(done)
+		readers.Wait()
+
+		require.Equal(t, 40, count(statuses, http.StatusOK))
+		require.NotEmpty(t, reads)
+		for _, read := range reads {
+			require.Equal(t, http.StatusOK, read.status, read.body)
+			var view venueobject.VenueView
+			read.decode(t, &view)
+			require.Equal(t, 1000-2*len(view.Bookings), view.Sectors[0].Available)
+		}
+	})
+
 	t.Run("answers CORS preflight requests", func(t *testing.T) {
 		request, err := http.NewRequestWithContext(t.Context(), http.MethodOptions, api.url("v1", "book"), nil)
 		require.NoError(t, err)
@@ -266,19 +321,37 @@ func (c *client) url(venueID, handler string) string {
 // without input.
 func (c *client) post(t *testing.T, venueID, handler, body string) response {
 	t.Helper()
-	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, c.url(venueID, handler), bytes.NewBufferString(body))
+	response, err := c.do(t.Context(), http.MethodPost, venueID, handler, body)
 	require.NoError(t, err)
-	if body != "" {
-		request.Header.Set("Content-Type", "application/json")
-	}
-	return send(t, request)
+	return response
 }
 
 func (c *client) get(t *testing.T, venueID, handler string) response {
 	t.Helper()
-	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, c.url(venueID, handler), nil)
+	response, err := c.do(t.Context(), http.MethodGet, venueID, handler, "")
 	require.NoError(t, err)
-	return send(t, request)
+	return response
+}
+
+// postStatus is post for other goroutines, where the test must not be failed: it returns only the status
+// code, 0 when the request could not be sent.
+func (c *client) postStatus(ctx context.Context, venueID, handler, body string) int {
+	response, err := c.do(ctx, http.MethodPost, venueID, handler, body)
+	if err != nil {
+		return 0
+	}
+	return response.status
+}
+
+func (c *client) do(ctx context.Context, method, venueID, handler, body string) (response, error) {
+	request, err := http.NewRequestWithContext(ctx, method, c.url(venueID, handler), strings.NewReader(body))
+	if err != nil {
+		return response{}, err
+	}
+	if body != "" {
+		request.Header.Set("Content-Type", "application/json")
+	}
+	return roundTrip(request)
 }
 
 func (c *client) initializedVenue(t *testing.T, layout string) string {
@@ -291,17 +364,50 @@ func (c *client) initializedVenue(t *testing.T, layout string) string {
 
 func send(t *testing.T, request *http.Request) response {
 	t.Helper()
-	httpResponse, err := http.DefaultClient.Do(request)
+	response, err := roundTrip(request)
 	require.NoError(t, err)
+	return response
+}
+
+func roundTrip(request *http.Request) (response, error) {
+	httpResponse, err := http.DefaultClient.Do(request)
+	if err != nil {
+		return response{}, err
+	}
 	defer httpResponse.Body.Close()
 	body, err := io.ReadAll(httpResponse.Body)
-	require.NoError(t, err)
-	return response{status: httpResponse.StatusCode, body: string(body)}
+	if err != nil {
+		return response{}, err
+	}
+	return response{status: httpResponse.StatusCode, body: string(body)}, nil
 }
 
 func (r response) decode(t *testing.T, target any) {
 	t.Helper()
 	require.NoError(t, json.Unmarshal([]byte(r.body), target), r.body)
+}
+
+// stateKeys lists the state entries of a venue, using the SQL introspection of Restate's admin API.
+func stateKeys(t *testing.T, adminPort int, venueID string) []string {
+	t.Helper()
+	query := fmt.Sprintf(`{"query": "SELECT key FROM state WHERE service_name = '%s' AND service_key = '%s' ORDER BY key"}`,
+		venueobject.ServiceName, venueID)
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost,
+		fmt.Sprintf("http://localhost:%d/query", adminPort), bytes.NewBufferString(query))
+	require.NoError(t, err)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Accept", "application/json")
+	var result struct {
+		Rows []struct {
+			Key string `json:"key"`
+		} `json:"rows"`
+	}
+	send(t, request).decode(t, &result)
+	keys := make([]string, len(result.Rows))
+	for i, row := range result.Rows {
+		keys[i] = row.Key
+	}
+	return keys
 }
 
 func uniqueVenueID() string {

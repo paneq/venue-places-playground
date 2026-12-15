@@ -20,11 +20,16 @@ func arena() LayoutInput {
 
 var allSeats = []string{"A-1-1", "A-1-2", "A-1-3", "A-2-1", "A-2-2"}
 
+func arenaLayout(t *testing.T) Layout {
+	t.Helper()
+	layout, _, err := Initialize(nil, "arena-1", arena())
+	require.NoError(t, err)
+	return layout
+}
+
 func newArena(t *testing.T) *Venue {
 	t.Helper()
-	venue, _, err := Initialize(nil, "arena-1", arena())
-	require.NoError(t, err)
-	return venue
+	return NewVenue("arena-1", arenaLayout(t))
 }
 
 type bookingOption func(*BookingRequest)
@@ -53,9 +58,9 @@ func bookingRequest(options ...bookingOption) BookingRequest {
 
 func mustBook(t *testing.T, venue *Venue, options ...bookingOption) Booking {
 	t.Helper()
-	outcome, err := venue.Book(bookingRequest(options...))
+	decision, err := venue.Book(bookingRequest(options...))
 	require.NoError(t, err)
-	return outcome.Booking
+	return decision.Booking
 }
 
 // requireRejection asserts that err is a domain rejection with the given reason and message.

@@ -1,4 +1,4 @@
-// Package venueobject exposes the venue aggregate as the Restate virtual object "Venue", keyed by venue id.
+// Package venueobject exposes the venue as the Restate virtual object "Venue", keyed by venue id.
 //
 // Restate runs at most one exclusive handler (initialize, book, cancel) per key at a time and queues the
 // rest, so commands on one venue never interleave: two people can never take the same seat. getState is
@@ -18,75 +18,93 @@ import (
 const ServiceName = "Venue"
 
 func Definition() restate.ServiceDefinition {
+	// book and cancel read only the state entries they need. With lazy state Restate sends each entry
+	// when it is read, instead of the whole state of the venue with every call.
+	lazyState := restate.WithEnableLazyState(true)
 	return restate.NewObject(ServiceName).
 		Handler("initialize", restate.NewObjectHandler(initialize)).
-		Handler("book", restate.NewObjectHandler(book)).
-		Handler("cancel", restate.NewObjectHandler(cancel)).
+		Handler("book", restate.NewObjectHandler(book, lazyState)).
+		Handler("cancel", restate.NewObjectHandler(cancel, lazyState)).
 		Handler("getState", restate.NewObjectSharedHandler(getState))
 }
 
 func initialize(ctx restate.ObjectContext, request LayoutRequest) (VenueView, error) {
-	existing, err := loadVenue(ctx)
+	existing, err := loadLayout(ctx)
 	if err != nil {
 		return VenueView{}, terminal(err)
 	}
-	venue, changed, err := domain.Initialize(existing, restate.Key(ctx), request.toDomain())
+	layout, changed, err := domain.Initialize(existing, restate.Key(ctx), request.toDomain())
 	if err != nil {
 		return VenueView{}, terminal(err)
 	}
 	if changed {
-		saveLayout(ctx, venue.Layout())
+		saveLayout(ctx, layout)
+		return venueView(domain.NewVenue(restate.Key(ctx), layout)), nil
+	}
+	venue, err := loadVenue(ctx, layout)
+	if err != nil {
+		return VenueView{}, terminal(err)
 	}
 	return venueView(venue), nil
 }
 
 func book(ctx restate.ObjectContext, request BookRequest) (BookingView, error) {
-	venue, err := requireVenue(ctx)
+	layout, err := requireLayout(ctx)
 	if err != nil {
 		return BookingView{}, err
 	}
-	outcome, err := venue.Book(request.toDomain())
+	places := newStatePlaces(ctx)
+	decision, err := domain.Book(layout, places, request.toDomain())
 	if err != nil {
 		return BookingView{}, terminal(err)
 	}
-	if outcome.Changed {
-		saveBookings(ctx, venue.Bookings())
+	if decision.Changed {
+		if err := places.save(ctx, decision); err != nil {
+			return BookingView{}, terminal(err)
+		}
 	}
-	return bookingView(outcome.Booking), nil
+	return bookingView(decision.Booking), nil
 }
 
 func cancel(ctx restate.ObjectContext, request CancelRequest) (BookingView, error) {
-	venue, err := requireVenue(ctx)
-	if err != nil {
+	if _, err := requireLayout(ctx); err != nil {
 		return BookingView{}, err
 	}
-	outcome, err := venue.Cancel(request.BookingID)
+	places := newStatePlaces(ctx)
+	decision, err := domain.Cancel(places, request.BookingID)
 	if err != nil {
 		return BookingView{}, terminal(err)
 	}
-	if outcome.Changed {
-		saveBookings(ctx, venue.Bookings())
+	if decision.Changed {
+		if err := places.save(ctx, decision); err != nil {
+			return BookingView{}, terminal(err)
+		}
 	}
-	return bookingView(outcome.Booking), nil
+	return bookingView(decision.Booking), nil
 }
 
 func getState(ctx restate.ObjectSharedContext, _ restate.Void) (VenueView, error) {
-	venue, err := requireVenue(ctx)
+	layout, err := requireLayout(ctx)
 	if err != nil {
 		return VenueView{}, err
+	}
+	venue, err := loadVenue(ctx, layout)
+	if err != nil {
+		return VenueView{}, terminal(err)
 	}
 	return venueView(venue), nil
 }
 
-func requireVenue(ctx restate.ObjectSharedContext) (*domain.Venue, error) {
-	venue, err := loadVenue(ctx)
+func requireLayout(ctx restate.ObjectSharedContext) (domain.Layout, error) {
+	stored, err := loadLayout(ctx)
 	if err != nil {
-		return nil, terminal(err)
+		return domain.Layout{}, terminal(err)
 	}
-	if venue, err = domain.RequireVenue(venue, restate.Key(ctx)); err != nil {
-		return nil, terminal(err)
+	layout, err := domain.RequireLayout(stored, restate.Key(ctx))
+	if err != nil {
+		return domain.Layout{}, terminal(err)
 	}
-	return venue, nil
+	return layout, nil
 }
 
 var statusOfErrorKind = map[domain.ErrorKind]restate.Code{
