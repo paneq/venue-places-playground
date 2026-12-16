@@ -2,19 +2,6 @@ package domain
 
 import "strings"
 
-// Places tells a command who holds what. A command asks only about the booking, seats and standing
-// sectors it touches, so an implementation can load each answer on demand: the Restate virtual object
-// reads one state key per question, and the cost of a command does not grow with the number of
-// bookings in the venue. Commands ask in a deterministic order, as Restate's replay requires.
-type Places interface {
-	// Booking returns the booking with the id; found is false when there is none.
-	Booking(bookingID string) (booking Booking, found bool, err error)
-	// SeatHolder returns the id of the active booking holding the seat, or "" when the seat is free.
-	SeatHolder(seatID string) (string, error)
-	// StandingTaken returns how many places of a standing sector are held by active bookings.
-	StandingTaken(sectorID string) (int, error)
-}
-
 // Decision is what a command decided. When Changed is false the command repeated an earlier one and
 // there is nothing to store. Otherwise the caller stores Booking and applies the seat and standing changes.
 type Decision struct {
@@ -61,46 +48,55 @@ func RequireLayout(layout *Layout, venueID string) (Layout, error) {
 	return *layout, nil
 }
 
-// Book books seats and/or standing places, all or nothing. Repeating a successful booking with the
-// same bookingId and content is a no-op that returns the existing booking.
+// Book decides a booking returned by ValidateBooking: all its places or none. It gets what is known
+// about these places only:
+//   - existing: the booking stored under the same id, nil when there is none;
+//   - seatHolders: the booking holding each requested seat, "" (or missing) when the seat is free;
+//   - standingTaken: the places taken in each requested standing sector.
 //
-// The request is first checked against the layout; only then the command asks Places about the
-// booking id, each requested seat and each requested standing sector.
-func Book(layout Layout, places Places, request BookingRequest) (Decision, error) {
-	booking, err := newBooking(layout, request)
-	if err != nil {
-		return Decision{}, err
-	}
-	existing, found, err := places.Booking(booking.BookingID)
-	if err != nil {
-		return Decision{}, err
-	}
-	if found {
-		if err := checkRepeated(existing, booking); err != nil {
+// Repeating a successful booking with the same id and content is a no-op returning the existing booking.
+func Book(layout Layout, booking Booking, existing *Booking, seatHolders map[string]string, standingTaken map[string]int) (Decision, error) {
+	if existing != nil {
+		if err := checkRepeated(*existing, booking); err != nil {
 			return Decision{}, err
 		}
-		return Decision{Booking: existing}, nil
+		return Decision{Booking: existing.clone()}, nil
 	}
-	seats, err := takeSeats(places, booking)
-	if err != nil {
-		return Decision{}, err
+
+	var takenSeats []string
+	seats := make([]SeatChange, len(booking.Seats))
+	for i, seat := range booking.Seats {
+		if seatHolders[seat] != "" {
+			takenSeats = append(takenSeats, seat)
+		}
+		seats[i] = SeatChange{SeatID: seat, Holder: booking.BookingID}
 	}
-	standing, err := takeStandingPlaces(layout, places, booking)
-	if err != nil {
-		return Decision{}, err
+	if len(takenSeats) > 0 {
+		return Decision{}, reject(ReasonSeatsAlreadyTaken, "seats already taken: %s", strings.Join(takenSeats, ", "))
 	}
-	return Decision{Booking: booking, Changed: true, Seats: seats, Standing: standing}, nil
+
+	standing := make([]StandingChange, len(booking.Standing))
+	for i, requested := range booking.Standing {
+		capacity, _ := layout.StandingCapacity(requested.SectorID)
+		taken := standingTaken[requested.SectorID]
+		if available := capacity - taken; requested.Quantity > available {
+			return Decision{}, reject(ReasonNotEnoughStandingPlaces, "sector %s has %d standing places left, requested %d",
+				requested.SectorID, available, requested.Quantity)
+		}
+		standing[i] = StandingChange{SectorID: requested.SectorID, Taken: taken + requested.Quantity}
+	}
+
+	return Decision{Booking: booking.clone(), Changed: true, Seats: seats, Standing: standing}, nil
 }
 
-// Cancel cancels a booking and frees its places. Cancelling a cancelled booking is a no-op.
-func Cancel(places Places, bookingID string) (Decision, error) {
-	booking, found, err := places.Booking(bookingID)
-	if err != nil {
-		return Decision{}, err
-	}
-	if !found {
+// Cancel decides cancelling a booking and freeing its places. It gets the booking stored under that id
+// (nil when there is none) and the places taken in its standing sectors. Cancelling a cancelled booking
+// is a no-op.
+func Cancel(bookingID string, existing *Booking, standingTaken map[string]int) (Decision, error) {
+	if existing == nil {
 		return Decision{}, reject(ReasonBookingNotFound, "booking %s does not exist", bookingID)
 	}
+	booking := existing.clone()
 	if booking.Status == Cancelled {
 		return Decision{Booking: booking}, nil
 	}
@@ -108,50 +104,10 @@ func Cancel(places Places, bookingID string) (Decision, error) {
 	for i, seat := range booking.Seats {
 		seats[i] = SeatChange{SeatID: seat}
 	}
-	standing := make([]StandingChange, 0, len(booking.Standing))
-	for _, held := range booking.Standing {
-		taken, err := places.StandingTaken(held.SectorID)
-		if err != nil {
-			return Decision{}, err
-		}
-		standing = append(standing, StandingChange{SectorID: held.SectorID, Taken: taken - held.Quantity})
+	standing := make([]StandingChange, len(booking.Standing))
+	for i, held := range booking.Standing {
+		standing[i] = StandingChange{SectorID: held.SectorID, Taken: standingTaken[held.SectorID] - held.Quantity}
 	}
 	booking.Status = Cancelled
 	return Decision{Booking: booking, Changed: true, Seats: seats, Standing: standing}, nil
-}
-
-func takeSeats(places Places, booking Booking) ([]SeatChange, error) {
-	changes := make([]SeatChange, 0, len(booking.Seats))
-	var taken []string
-	for _, seat := range booking.Seats {
-		holder, err := places.SeatHolder(seat)
-		if err != nil {
-			return nil, err
-		}
-		if holder != "" {
-			taken = append(taken, seat)
-		}
-		changes = append(changes, SeatChange{SeatID: seat, Holder: booking.BookingID})
-	}
-	if len(taken) > 0 {
-		return nil, reject(ReasonSeatsAlreadyTaken, "seats already taken: %s", strings.Join(taken, ", "))
-	}
-	return changes, nil
-}
-
-func takeStandingPlaces(layout Layout, places Places, booking Booking) ([]StandingChange, error) {
-	changes := make([]StandingChange, 0, len(booking.Standing))
-	for _, requested := range booking.Standing {
-		taken, err := places.StandingTaken(requested.SectorID)
-		if err != nil {
-			return nil, err
-		}
-		capacity, _ := layout.StandingCapacity(requested.SectorID)
-		if available := capacity - taken; requested.Quantity > available {
-			return nil, reject(ReasonNotEnoughStandingPlaces, "sector %s has %d standing places left, requested %d",
-				requested.SectorID, available, requested.Quantity)
-		}
-		changes = append(changes, StandingChange{SectorID: requested.SectorID, Taken: taken + requested.Quantity})
-	}
-	return changes, nil
 }

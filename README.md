@@ -53,9 +53,9 @@ Go), with the same rules and error messages. Its shape follows how each platform
 
 - The Durable Object stays in memory between calls, so the TypeScript `Venue` is the whole venue: loaded once
   from SQLite, it runs a command and the object stores the one booking row that changed.
-- A Restate handler starts from scratch on every call. So the Go commands (`domain.Book`, `domain.Cancel`)
-  ask a `Places` port only about the booking, seats and standing sectors they touch, and return a
-  `Decision` with what to store. The virtual object answers each question by reading one state entry.
+- A Restate handler starts from scratch on every call. So `book` first reads only the entries the booking
+  touches (its id, its seats, its standing sectors) and passes them to `domain.Book` as plain data. The
+  domain returns a `Decision` with what to store, and the handler stores it.
 
 ## How each platform keeps places conflict-free
 

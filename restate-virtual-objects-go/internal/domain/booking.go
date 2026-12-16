@@ -39,9 +39,10 @@ const maxCustomerLength = 100
 
 var bookingIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
-// newBooking validates a request against the layout alone, before anything about the current
-// occupancy is read.
-func newBooking(layout Layout, request BookingRequest) (Booking, error) {
+// ValidateBooking checks a booking request against the layout alone: ids, customer, duplicates,
+// quantities, and that every seat and standing sector exists. It returns the booking to make.
+// Whether the places are free is decided by Book.
+func ValidateBooking(layout Layout, request BookingRequest) (Booking, error) {
 	if !bookingIDPattern.MatchString(request.BookingID) {
 		return Booking{}, invalidRequest(`bookingId must be 1-64 letters, digits, "-" or "_"`)
 	}

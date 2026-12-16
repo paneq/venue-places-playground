@@ -62,52 +62,47 @@ type storedStandingPlaces struct {
 	Quantity int    `json:"quantity"`
 }
 
-// statePlaces answers the questions of domain commands from the object's state, one entry per
-// question. With lazy state, Restate sends each entry only when it is read.
-type statePlaces struct {
-	ctx restate.ObjectSharedContext
-	// Numbers of the bookings read, so that an updated booking keeps its place in the booking order.
-	numbers map[string]int
-}
-
-var _ domain.Places = (*statePlaces)(nil)
-
-func newStatePlaces(ctx restate.ObjectSharedContext) *statePlaces {
-	return &statePlaces{ctx: ctx, numbers: map[string]int{}}
-}
-
-func (p *statePlaces) Booking(bookingID string) (domain.Booking, bool, error) {
-	stored, err := restate.Get[*storedBooking](p.ctx, bookingKeyPrefix+bookingID)
+// readBooking returns the stored booking with the id, nil when there is none.
+func readBooking(ctx restate.ObjectSharedContext, bookingID string) (*storedBooking, error) {
+	stored, err := restate.Get[*storedBooking](ctx, bookingKeyPrefix+bookingID)
 	if err != nil {
-		return domain.Booking{}, false, err
+		return nil, err
 	}
-	if stored == nil {
-		return domain.Booking{}, false, nil
-	}
-	p.numbers[bookingID] = stored.Number
-	return stored.toDomain(), true, nil
+	return stored, nil
 }
 
-func (p *statePlaces) SeatHolder(seatID string) (string, error) {
-	holder, err := restate.Get[string](p.ctx, seatKeyPrefix+seatID)
-	if err != nil {
-		return "", err
+// readSeatHolders returns the booking holding each of the seats; free seats are left out.
+func readSeatHolders(ctx restate.ObjectSharedContext, seats []string) (map[string]string, error) {
+	holders := make(map[string]string, len(seats))
+	for _, seat := range seats {
+		holder, err := restate.Get[string](ctx, seatKeyPrefix+seat)
+		if err != nil {
+			return nil, err
+		}
+		if holder != "" {
+			holders[seat] = holder
+		}
 	}
-	return holder, nil
+	return holders, nil
 }
 
-func (p *statePlaces) StandingTaken(sectorID string) (int, error) {
-	taken, err := restate.Get[int](p.ctx, standingKeyPrefix+sectorID)
-	if err != nil {
-		return 0, err
+// readStandingTaken returns the places taken in the standing sector of each of the places.
+func readStandingTaken(ctx restate.ObjectSharedContext, places []domain.StandingPlaces) (map[string]int, error) {
+	taken := make(map[string]int, len(places))
+	for _, p := range places {
+		count, err := restate.Get[int](ctx, standingKeyPrefix+p.SectorID)
+		if err != nil {
+			return nil, err
+		}
+		taken[p.SectorID] = count
 	}
 	return taken, nil
 }
 
-// save stores what a command decided.
-func (p *statePlaces) save(ctx restate.ObjectContext, decision domain.Decision) error {
-	number, known := p.numbers[decision.Booking.BookingID]
-	if !known {
+// save stores what a command decided. number is the booking's place in booking order; 0 for a new booking,
+// which gets the next number.
+func save(ctx restate.ObjectContext, decision domain.Decision, number int) error {
+	if number == 0 {
 		count, err := restate.Get[int](ctx, bookingCountKey)
 		if err != nil {
 			return err
@@ -191,6 +186,15 @@ func (l storedLayout) toDomain() domain.Layout {
 		}
 	}
 	return domain.Layout{Name: l.Name, Sectors: sectors}
+}
+
+// domainBooking converts a stored booking, nil when there is none.
+func domainBooking(stored *storedBooking) *domain.Booking {
+	if stored == nil {
+		return nil
+	}
+	booking := stored.toDomain()
+	return &booking
 }
 
 func (b storedBooking) toDomain() domain.Booking {

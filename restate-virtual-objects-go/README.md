@@ -7,12 +7,14 @@ One virtual object `Venue` keyed by venue id. Restate's ingress exposes its hand
 HTTP ──▶ Restate server :8080 (ingress, journal, state, one call per key) ──▶ this Go service :9080
 ```
 
-- `internal/domain/`: the rules, with no Restate imports. `Book` and `Cancel` ask a `Places` port about the
-  booking, seats and standing sectors they touch and return a `Decision` with what to store. `Venue` is
-  the whole venue in memory, used to show it.
+- `internal/domain/`: the rules, with no Restate imports. `ValidateBooking` checks a request against the
+  layout. `Book` and `Cancel` get what is known about the places involved (who holds the seats, how many
+  places are taken in the sectors) as plain data and return a `Decision` with what to store. `Venue` is the
+  whole venue in memory, used to show it.
 - `internal/venueobject/venue_object.go`: the handlers. `initialize`, `book` and `cancel` are exclusive:
-  Restate runs one of them per key at a time and queues the others. `getState` is shared and runs
-  concurrently. Rejections become terminal errors with an HTTP code and a `reason` in the metadata, so
+  Restate runs one of them per key at a time and queues the others. `book` validates the request, reads
+  the entries the booking touches, lets `domain.Book` decide and stores the decision. `getState` is shared
+  and runs concurrently. Rejections become terminal errors with an HTTP code and a `reason` in the metadata, so
   Restate does not retry them.
 - `internal/venueobject/state.go`: the object's K/V state, one small entry per thing:
 
@@ -46,7 +48,7 @@ restatedev/tap/restate`, run `restate-server` and `restate deployments register 
 
 ## Tests
 
-- `internal/domain/`: the business rules, and that commands ask `Places` only about what they touch.
+- `internal/domain/`: the business rules, on plain data.
 - `internal/venueobject/`: API tests. The SDK's test environment starts Restate in Docker
   (testcontainers), registers the handlers served by the test process and the tests call the ingress over
   HTTP, like the UI does. Covers the full flow, status codes and error bodies, input validation, 20

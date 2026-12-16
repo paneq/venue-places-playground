@@ -27,11 +27,6 @@ func arenaLayout(t *testing.T) Layout {
 	return layout
 }
 
-func newArena(t *testing.T) *Venue {
-	t.Helper()
-	return NewVenue("arena-1", arenaLayout(t))
-}
-
 type bookingOption func(*BookingRequest)
 
 func withID(id, customer string) bookingOption {
@@ -56,11 +51,12 @@ func bookingRequest(options ...bookingOption) BookingRequest {
 	return request
 }
 
-func mustBook(t *testing.T, venue *Venue, options ...bookingOption) Booking {
+// validBooking returns the booking that ValidateBooking makes of a request in the arena.
+func validBooking(t *testing.T, options ...bookingOption) Booking {
 	t.Helper()
-	decision, err := venue.Book(bookingRequest(options...))
+	booking, err := ValidateBooking(arenaLayout(t), bookingRequest(options...))
 	require.NoError(t, err)
-	return decision.Booking
+	return booking
 }
 
 // requireRejection asserts that err is a domain rejection with the given reason and message.

@@ -89,3 +89,26 @@ func TestValidateLayoutLimitsTheTotalNumberOfSeats(t *testing.T) {
 	requireRejection(t, err, ReasonInvalidLayout,
 		fmt.Sprintf("layout can contain at most %d seats, got %d", MaxTotalSeats, MaxTotalSeats+1))
 }
+
+func TestLayoutHasSeat(t *testing.T) {
+	layout := arenaLayout(t) // sector A: row 1 with 3 seats, row 2 with 2 seats; standing sector FLOOR
+
+	for seat, exists := range map[string]bool{
+		"A-1-1": true, "A-1-3": true, "A-2-2": true,
+		"A-1-4": false, "A-2-3": false, "A-1-0": false, "A-3-1": false, "B-1-1": false,
+		"A-1-01": false, "A-1-+1": false, "A-1": false, "A-1-1-1": false, "FLOOR-1-1": false, "": false,
+	} {
+		require.Equal(t, exists, layout.HasSeat(seat), seat)
+	}
+}
+
+func TestLayoutStandingCapacity(t *testing.T) {
+	layout := arenaLayout(t)
+
+	capacity, standing := layout.StandingCapacity("FLOOR")
+	_, seatedIsStanding := layout.StandingCapacity("A")
+
+	require.Equal(t, 5, capacity)
+	require.True(t, standing)
+	require.False(t, seatedIsStanding)
+}

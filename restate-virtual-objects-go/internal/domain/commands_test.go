@@ -1,98 +1,158 @@
 package domain
 
 import (
-	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
-// recordingPlaces answers from an in-memory venue and records every question a command asks.
-type recordingPlaces struct {
-	venue     *Venue
-	questions []string
-	err       error
-}
-
-func (r *recordingPlaces) Booking(bookingID string) (Booking, bool, error) {
-	r.questions = append(r.questions, "booking "+bookingID)
-	if r.err != nil {
-		return Booking{}, false, r.err
-	}
-	return r.venue.Booking(bookingID)
-}
-
-func (r *recordingPlaces) SeatHolder(seatID string) (string, error) {
-	r.questions = append(r.questions, "seat "+seatID)
-	return r.venue.SeatHolder(seatID)
-}
-
-func (r *recordingPlaces) StandingTaken(sectorID string) (int, error) {
-	r.questions = append(r.questions, "standing "+sectorID)
-	return r.venue.StandingTaken(sectorID)
-}
-
-func TestBookAsksOnlyAboutTheBookingSeatsAndSectorsItTouches(t *testing.T) {
-	venue := newArena(t)
-	mustBook(t, venue, withID("alice", "Alice"), withSeats("A-2-1"), withStanding("FLOOR", 1))
-	places := &recordingPlaces{venue: venue}
-
-	_, err := Book(venue.Layout(), places, bookingRequest(withID("bob", "Bob"), withSeats("A-1-1", "A-1-2"), withStanding("FLOOR", 2)))
+func TestInitializeValidatesTheLayout(t *testing.T) {
+	layout, changed, err := Initialize(nil, "arena-1", arena())
 
 	require.NoError(t, err)
-	require.Equal(t, []string{"booking bob", "seat A-1-1", "seat A-1-2", "standing FLOOR"}, places.questions)
+	require.True(t, changed)
+	require.Equal(t, "Arena", layout.Name)
 }
 
-func TestBookChecksTheRequestAgainstTheLayoutBeforeAskingAnything(t *testing.T) {
-	places := &recordingPlaces{venue: newArena(t)}
-
-	_, err := Book(arenaLayout(t), places, bookingRequest(withSeats("A-1-1", "A-7-7")))
-
-	requireRejection(t, err, ReasonUnknownSeats, "unknown seats: A-7-7")
-	require.Empty(t, places.questions)
-}
-
-func TestCancelAsksOnlyAboutTheBookingAndItsStandingSectors(t *testing.T) {
-	venue := newArena(t)
-	mustBook(t, venue, withSeats("A-1-1", "A-1-2"), withStanding("FLOOR", 2))
-	places := &recordingPlaces{venue: venue}
-
-	_, err := Cancel(places, "b-1")
-
-	require.NoError(t, err)
-	require.Equal(t, []string{"booking b-1", "standing FLOOR"}, places.questions)
-}
-
-func TestCommandsReturnErrorsOfPlaces(t *testing.T) {
-	failure := errors.New("cannot read state")
-	places := &recordingPlaces{venue: newArena(t), err: failure}
-
-	_, bookErr := Book(arenaLayout(t), places, bookingRequest(withSeats("A-1-1")))
-	_, cancelErr := Cancel(places, "b-1")
-
-	require.ErrorIs(t, bookErr, failure)
-	require.ErrorIs(t, cancelErr, failure)
-}
-
-func TestLayoutHasSeat(t *testing.T) {
-	layout := arenaLayout(t) // sector A: row 1 with 3 seats, row 2 with 2 seats; standing sector FLOOR
-
-	for seat, exists := range map[string]bool{
-		"A-1-1": true, "A-1-3": true, "A-2-2": true,
-		"A-1-4": false, "A-2-3": false, "A-1-0": false, "A-3-1": false, "B-1-1": false,
-		"A-1-01": false, "A-1-+1": false, "A-1": false, "A-1-1-1": false, "FLOOR-1-1": false, "": false,
-	} {
-		require.Equal(t, exists, layout.HasSeat(seat), seat)
-	}
-}
-
-func TestLayoutStandingCapacity(t *testing.T) {
+func TestInitializeAgainWithTheSameLayoutIsANoOp(t *testing.T) {
 	layout := arenaLayout(t)
 
-	capacity, standing := layout.StandingCapacity("FLOOR")
-	_, seatedIsStanding := layout.StandingCapacity("A")
+	again, changed, err := Initialize(&layout, "arena-1", arena())
 
-	require.Equal(t, 5, capacity)
-	require.True(t, standing)
-	require.False(t, seatedIsStanding)
+	require.NoError(t, err)
+	require.False(t, changed)
+	require.Equal(t, layout, again)
+}
+
+func TestInitializeAgainWithADifferentLayoutIsRejected(t *testing.T) {
+	layout := arenaLayout(t)
+	other := arena()
+	other.Name = "Other"
+
+	_, _, err := Initialize(&layout, "arena-1", other)
+
+	requireRejection(t, err, ReasonVenueAlreadyInitialized, "venue arena-1 is already initialized with a different layout")
+}
+
+func TestCommandsRequireAnInitializedVenue(t *testing.T) {
+	_, err := RequireLayout(nil, "arena-9")
+
+	requireRejection(t, err, ReasonVenueNotFound, "venue arena-9 does not exist, initialize it first")
+}
+
+func TestBookFreeSeats(t *testing.T) {
+	booking := validBooking(t, withSeats("A-1-1", "A-1-2"))
+
+	decision, err := Book(arenaLayout(t), booking, nil, nil, nil)
+
+	require.NoError(t, err)
+	require.True(t, decision.Changed)
+	require.Equal(t, booking, decision.Booking)
+	require.Equal(t, []SeatChange{{SeatID: "A-1-1", Holder: "b-1"}, {SeatID: "A-1-2", Holder: "b-1"}}, decision.Seats)
+	require.Empty(t, decision.Standing)
+}
+
+func TestBookRejectsSeatsTakenBySomeoneElse(t *testing.T) {
+	booking := validBooking(t, withID("bob", "Bob"), withSeats("A-1-1", "A-1-2", "A-1-3"))
+	holders := map[string]string{"A-1-2": "alice", "A-1-3": "carol"}
+
+	_, err := Book(arenaLayout(t), booking, nil, holders, nil)
+
+	requireRejection(t, err, ReasonSeatsAlreadyTaken, "seats already taken: A-1-2, A-1-3")
+}
+
+func TestBookTakesStandingPlacesUpToTheCapacity(t *testing.T) {
+	booking := validBooking(t, withStanding("FLOOR", 3))
+
+	decision, err := Book(arenaLayout(t), booking, nil, nil, map[string]int{"FLOOR": 2})
+
+	require.NoError(t, err)
+	require.Equal(t, []StandingChange{{SectorID: "FLOOR", Taken: 5}}, decision.Standing)
+}
+
+func TestBookRejectsMoreStandingPlacesThanAreLeft(t *testing.T) {
+	booking := validBooking(t, withStanding("FLOOR", 2))
+
+	_, err := Book(arenaLayout(t), booking, nil, nil, map[string]int{"FLOOR": 4})
+
+	requireRejection(t, err, ReasonNotEnoughStandingPlaces, "sector FLOOR has 1 standing places left, requested 2")
+}
+
+func TestBookSeatsAndStandingPlacesTogether(t *testing.T) {
+	booking := validBooking(t, withSeats("A-2-1"), withStanding("FLOOR", 2))
+
+	decision, err := Book(arenaLayout(t), booking, nil, nil, map[string]int{"FLOOR": 1})
+
+	require.NoError(t, err)
+	require.Equal(t, []SeatChange{{SeatID: "A-2-1", Holder: "b-1"}}, decision.Seats)
+	require.Equal(t, []StandingChange{{SectorID: "FLOOR", Taken: 3}}, decision.Standing)
+}
+
+func TestBookTakesNoSeatWhenStandingPlacesAreNotAvailable(t *testing.T) {
+	booking := validBooking(t, withSeats("A-2-1"), withStanding("FLOOR", 6))
+
+	_, err := Book(arenaLayout(t), booking, nil, nil, nil)
+
+	requireRejection(t, err, ReasonNotEnoughStandingPlaces, "sector FLOOR has 5 standing places left, requested 6")
+}
+
+func TestRepeatedBookingReturnsTheExistingBookingUnchanged(t *testing.T) {
+	existing := validBooking(t, withSeats("A-1-1", "A-1-2"), withStanding("FLOOR", 1))
+	repeated := validBooking(t, withSeats("A-1-2", "A-1-1"), withStanding("FLOOR", 1))
+
+	decision, err := Book(arenaLayout(t), repeated, &existing,
+		map[string]string{"A-1-1": "b-1", "A-1-2": "b-1"}, map[string]int{"FLOOR": 1})
+
+	require.NoError(t, err)
+	require.Equal(t, Decision{Booking: existing}, decision)
+}
+
+func TestReusingABookingIDForDifferentPlacesIsRejected(t *testing.T) {
+	existing := validBooking(t, withSeats("A-1-1"))
+
+	_, err := Book(arenaLayout(t), validBooking(t, withSeats("A-1-3")), &existing, nil, nil)
+
+	requireRejection(t, err, ReasonBookingIDConflict, "bookingId b-1 is already used by a different booking")
+}
+
+func TestReusingTheBookingIDOfACancelledBookingIsRejected(t *testing.T) {
+	existing := validBooking(t, withSeats("A-1-1"))
+	existing.Status = Cancelled
+
+	_, err := Book(arenaLayout(t), validBooking(t, withSeats("A-1-1")), &existing, nil, nil)
+
+	requireRejection(t, err, ReasonBookingCancelled, "booking b-1 was cancelled, use a new bookingId")
+}
+
+func TestCancelFreesSeatsAndStandingPlaces(t *testing.T) {
+	existing := validBooking(t, withSeats("A-1-1", "A-2-2"), withStanding("FLOOR", 3))
+
+	decision, err := Cancel("b-1", &existing, map[string]int{"FLOOR": 4})
+
+	require.NoError(t, err)
+	cancelled := existing
+	cancelled.Status = Cancelled
+	require.Equal(t, Decision{
+		Booking:  cancelled,
+		Changed:  true,
+		Seats:    []SeatChange{{SeatID: "A-1-1"}, {SeatID: "A-2-2"}},
+		Standing: []StandingChange{{SectorID: "FLOOR", Taken: 1}},
+	}, decision)
+	require.Equal(t, Active, existing.Status, "the input booking is left as it was")
+}
+
+func TestCancellingACancelledBookingIsANoOp(t *testing.T) {
+	existing := validBooking(t, withSeats("A-1-1"))
+	existing.Status = Cancelled
+
+	decision, err := Cancel("b-1", &existing, nil)
+
+	require.NoError(t, err)
+	require.Equal(t, Decision{Booking: existing}, decision)
+}
+
+func TestCancelRejectsAnUnknownBooking(t *testing.T) {
+	_, err := Cancel("nope", nil, nil)
+
+	requireRejection(t, err, ReasonBookingNotFound, "booking nope does not exist")
 }

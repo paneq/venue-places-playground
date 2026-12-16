@@ -18,8 +18,8 @@ import (
 const ServiceName = "Venue"
 
 func Definition() restate.ServiceDefinition {
-	// book and cancel read only the state entries they need. With lazy state Restate sends each entry
-	// when it is read, instead of the whole state of the venue with every call.
+	// book and cancel read only the few state entries they touch. With lazy state Restate sends each
+	// entry when it is read, instead of the whole state of the venue with every call.
 	lazyState := restate.WithEnableLazyState(true)
 	return restate.NewObject(ServiceName).
 		Handler("initialize", restate.NewObjectHandler(initialize)).
@@ -53,13 +53,31 @@ func book(ctx restate.ObjectContext, request BookRequest) (BookingView, error) {
 	if err != nil {
 		return BookingView{}, err
 	}
-	places := newStatePlaces(ctx)
-	decision, err := domain.Book(layout, places, request.toDomain())
+	booking, err := domain.ValidateBooking(layout, request.toDomain())
+	if err != nil {
+		return BookingView{}, terminal(err)
+	}
+
+	// Read only what this booking touches: its id, its seats and its standing sectors.
+	existing, err := readBooking(ctx, booking.BookingID)
+	if err != nil {
+		return BookingView{}, terminal(err)
+	}
+	seatHolders, err := readSeatHolders(ctx, booking.Seats)
+	if err != nil {
+		return BookingView{}, terminal(err)
+	}
+	standingTaken, err := readStandingTaken(ctx, booking.Standing)
+	if err != nil {
+		return BookingView{}, terminal(err)
+	}
+
+	decision, err := domain.Book(layout, booking, domainBooking(existing), seatHolders, standingTaken)
 	if err != nil {
 		return BookingView{}, terminal(err)
 	}
 	if decision.Changed {
-		if err := places.save(ctx, decision); err != nil {
+		if err := save(ctx, decision, 0); err != nil {
 			return BookingView{}, terminal(err)
 		}
 	}
@@ -70,13 +88,28 @@ func cancel(ctx restate.ObjectContext, request CancelRequest) (BookingView, erro
 	if _, err := requireLayout(ctx); err != nil {
 		return BookingView{}, err
 	}
-	places := newStatePlaces(ctx)
-	decision, err := domain.Cancel(places, request.BookingID)
+
+	// Read the booking and the standing sectors it holds places in.
+	existing, err := readBooking(ctx, request.BookingID)
+	if err != nil {
+		return BookingView{}, terminal(err)
+	}
+	booking := domainBooking(existing)
+	var standing []domain.StandingPlaces
+	if booking != nil {
+		standing = booking.Standing
+	}
+	standingTaken, err := readStandingTaken(ctx, standing)
+	if err != nil {
+		return BookingView{}, terminal(err)
+	}
+
+	decision, err := domain.Cancel(request.BookingID, booking, standingTaken)
 	if err != nil {
 		return BookingView{}, terminal(err)
 	}
 	if decision.Changed {
-		if err := places.save(ctx, decision); err != nil {
+		if err := save(ctx, decision, existing.Number); err != nil {
 			return BookingView{}, terminal(err)
 		}
 	}
